@@ -1,0 +1,908 @@
+﻿param(
+    [string]$ConfigPath = ''
+)
+
+$ErrorActionPreference = 'Stop'
+try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }
+
+# ============================================================================
+#  Встроенные значения на случай, если чего-то нет в ini
+# ============================================================================
+
+$BUILTIN_INI = @'
+[defaults]
+subdirs          =
+subdirs_markers  = package.json, composer.json
+subdirs_skip     = .*, node_modules, vendor, dist, build
+commands         = claude, terminal, explorer
+osp             = no
+osp_modules     = C:\OSPanel\modules
+osp_env         = osp add ${php}
+osp_project_ini = .osp\project.ini
+osp_php_key     = php_engine
+php_mode        = ini
+
+[command:claude]
+title = Claude
+shell = powershell
+keep  = yes
+run   = claude
+
+[command:terminal]
+title = Терминал (cmd)
+shell = cmd
+keep  = yes
+
+[command:explorer]
+title = Открыть папку в проводнике
+shell = none
+run   = explorer.exe "${path}"
+
+[command:php]
+title   = PHP shell (среда OSPanel)
+shell   = cmd
+keep    = yes
+php     = ini
+if_file = ${osp_ini}
+
+[command:php-select]
+title = PHP shell — выбрать версию
+shell = cmd
+keep  = yes
+php   = select
+
+[command:composer-install]
+title   = composer install
+shell   = cmd
+keep    = yes
+php     = ini
+if_file = composer.json
+run     = composer install
+
+[command:composer-update]
+title   = composer update
+shell   = cmd
+keep    = yes
+php     = ini
+if_file = composer.json
+run     = composer update
+
+[command:npm-install]
+title   = npm install
+shell   = cmd
+keep    = yes
+if_file = package.json
+run     = npm install
+
+[command:npm-dev]
+title         = npm run dev
+shell         = cmd
+keep          = yes
+if_npm_script = dev
+run           = npm run dev
+
+[command:npm-build]
+title         = npm run build
+shell         = cmd
+keep          = yes
+if_npm_script = build
+run           = npm run build
+
+[command:npm-run]
+title        = npm run ...
+shell        = cmd
+keep         = yes
+if_file      = package.json
+select       = npm-scripts
+select_title = Скрипты package.json
+run          = npm run ${select}
+'@
+
+# ============================================================================
+#  Разбор ini
+# ============================================================================
+
+function Read-IniLines {
+    # Возвращает упорядоченный словарь: имя секции -> словарь ключ -> массив значений.
+    # Ключ можно повторять (например run) — значения накапливаются.
+    # Строка без '=' попадает в псевдоключ '*' (совместимость со старым [directories]).
+    param([string[]]$Lines)
+
+    $sections = [ordered]@{}
+    $cur = $null
+    foreach ($raw in $Lines) {
+        if ($null -eq $raw) { continue }
+        $line = $raw.Trim()
+        if (-not $line) { continue }
+        if ($line[0] -eq ';' -or $line[0] -eq '#') { continue }
+
+        if ($line[0] -eq '[' -and $line[$line.Length - 1] -eq ']') {
+            $name = $line.Substring(1, $line.Length - 2).Trim()
+            if (-not $sections.Contains($name)) { $sections[$name] = [ordered]@{} }
+            $cur = $sections[$name]
+            continue
+        }
+        if ($null -eq $cur) { continue }
+
+        $eq = $line.IndexOf('=')
+        if ($eq -ge 0) {
+            $key = $line.Substring(0, $eq).Trim().ToLower()
+            $val = $line.Substring($eq + 1).Trim()
+        } else {
+            $key = '*'
+            $val = $line
+        }
+        if (-not $key) { continue }
+        if ($val.Length -ge 2 -and $val[0] -eq '"' -and $val[$val.Length - 1] -eq '"') {
+            $val = $val.Substring(1, $val.Length - 2)
+        }
+        if (-not $cur.Contains($key)) { $cur[$key] = @() }
+        $cur[$key] = @($cur[$key]) + $val
+    }
+    return $sections
+}
+
+function Read-IniFile {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return [ordered]@{} }
+    $lines = @(Get-Content -LiteralPath $Path -Encoding UTF8 -ErrorAction SilentlyContinue)
+    return Read-IniLines -Lines $lines
+}
+
+function Get-IniValue {
+    param($Section, [string]$Key, $Default = $null)
+    if ($null -eq $Section) { return $Default }
+    if (-not $Section.Contains($Key)) { return $Default }
+    $vals = @($Section[$Key])
+    if ($vals.Count -eq 0) { return $Default }
+    return $vals[$vals.Count - 1]
+}
+
+function Get-IniList {
+    param($Section, [string]$Key)
+    if ($null -eq $Section) { return @() }
+    if (-not $Section.Contains($Key)) { return @() }
+    return @($Section[$Key])
+}
+
+function Get-Setting {
+    # Значение из секции, иначе из [defaults], иначе из встроенных значений.
+    param($Section, [string]$Key, $Fallback = $null)
+    $v = Get-IniValue $Section $Key $null
+    if ($null -ne $v) { return $v }
+    $v = Get-IniValue $script:UserDefaults $Key $null
+    if ($null -ne $v) { return $v }
+    $v = Get-IniValue $script:BuiltinDefaults $Key $null
+    if ($null -ne $v) { return $v }
+    return $Fallback
+}
+
+function Split-Csv {
+    param([string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return @() }
+    return @($Text -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+
+function Get-Bool {
+    param($Value, [bool]$Default = $false)
+    if ($null -eq $Value) { return $Default }
+    $s = ([string]$Value).Trim().ToLower()
+    if ($s -eq '') { return $Default }
+    if (@('1', 'yes', 'y', 'true', 'on', 'да') -contains $s)  { return $true }
+    if (@('0', 'no', 'n', 'false', 'off', 'нет') -contains $s) { return $false }
+    return $Default
+}
+
+function Expand-Path {
+    param([string]$Text)
+    if (-not $Text) { return $Text }
+    return [Environment]::ExpandEnvironmentVariables($Text.Trim().Trim('"'))
+}
+
+function Expand-Tokens {
+    param([string]$Text, [hashtable]$Vars)
+    if (-not $Text) { return $Text }
+    foreach ($k in $Vars.Keys) {
+        $Text = $Text.Replace('${' + $k + '}', [string]$Vars[$k])
+    }
+    return $Text
+}
+
+function Test-NameMatch {
+    param([string]$Name, [string[]]$Patterns)
+    foreach ($p in $Patterns) {
+        if ($Name -like $p) { return $true }
+    }
+    return $false
+}
+
+# ============================================================================
+#  Интерфейс: прокручиваемый список
+# ============================================================================
+
+function Find-NextSelectable {
+    param([bool[]]$Sel, [int]$From, [int]$Step)
+    $n = $Sel.Count
+    if ($n -eq 0) { return $From }
+    $i = $From
+    for ($k = 0; $k -lt $n; $k++) {
+        $i += $Step
+        if ($i -lt 0)   { $i = $n - 1 }
+        if ($i -ge $n)  { $i = 0 }
+        if ($Sel[$i])   { return $i }
+    }
+    return $From
+}
+
+function Write-Row {
+    param([int]$Row, [string]$Text, [ConsoleColor]$Color = [ConsoleColor]::Gray, [bool]$Dim = $false)
+    $width = [Math]::Max(20, [Console]::WindowWidth - 1)
+    if ($Text.Length -gt $width) { $Text = $Text.Substring(0, $width) }
+    $padded = $Text.PadRight($width)
+    [Console]::SetCursorPosition(0, $Row)
+    if ($Dim) {
+        Write-Host $padded -NoNewline
+    } else {
+        Write-Host $padded -ForegroundColor $Color -NoNewline
+    }
+}
+
+function Select-FromList {
+    param(
+        [Parameter(Mandatory)][string]   $Title,
+        [Parameter(Mandatory)][string[]] $Items,
+        [string[]] $Tags = @(),
+        [bool[]]   $Selectable = @(),
+        [string]   $Hint,
+        [int]      $InitialIndex = 0
+    )
+    if (-not $Items -or $Items.Count -eq 0) { return -1 }
+    $count = $Items.Count
+
+    $sel = $Selectable
+    if (-not $sel -or $sel.Count -ne $count) {
+        $sel = New-Object 'bool[]' $count
+        for ($i = 0; $i -lt $count; $i++) { $sel[$i] = $true }
+    }
+
+    $firstSel = -1; $lastSel = -1
+    for ($i = 0; $i -lt $count; $i++) {
+        if ($sel[$i]) { if ($firstSel -lt 0) { $firstSel = $i }; $lastSel = $i }
+    }
+    if ($firstSel -lt 0) { return -1 }
+
+    $idx = $InitialIndex
+    if ($idx -lt 0 -or $idx -ge $count -or -not $sel[$idx]) { $idx = $firstSel }
+
+    [Console]::CursorVisible = $false
+    try {
+        Clear-Host
+        foreach ($tl in @($Title -split "`r?`n")) { Write-Host $tl -ForegroundColor Cyan }
+        Write-Host ''
+        $hintText = if ($Hint) { $Hint } else { 'UP/DOWN — навигация, Enter — выбор, Esc — назад' }
+        Write-Host $hintText -ForegroundColor DarkGray
+        Write-Host ''
+        $listTop = [Console]::CursorTop
+
+        # Строк под список: столько, сколько влезает в окно, плюс строка-индикатор прокрутки.
+        $avail = [Console]::WindowHeight - $listTop - 2
+        if ($avail -lt 1) { $avail = 1 }
+        $view = [Math]::Min($count, $avail)
+        for ($i = 0; $i -le $view; $i++) { Write-Host '' }
+        $top = 0
+
+        while ($true) {
+            if ($idx -lt $top)            { $top = $idx }
+            if ($idx -ge $top + $view)    { $top = $idx - $view + 1 }
+            if ($top -gt $count - $view)  { $top = $count - $view }
+            if ($top -lt 0)               { $top = 0 }
+
+            for ($r = 0; $r -lt $view; $r++) {
+                $i = $top + $r
+                if ($i -ge $count) { Write-Row -Row ($listTop + $r) -Text '' -Dim $true; continue }
+
+                $tag = if ($Tags -and $i -lt $Tags.Count) { $Tags[$i] } else { '' }
+                if (-not $sel[$i]) {
+                    $text = "$($Items[$i])$tag"
+                    if ($Items[$i].Trim()) {
+                        Write-Row -Row ($listTop + $r) -Text $text -Color DarkCyan
+                    } else {
+                        Write-Row -Row ($listTop + $r) -Text $text -Dim $true
+                    }
+                    continue
+                }
+                $marker = if ($i -eq $idx) { '  > ' } else { '    ' }
+                $text = "$marker$($Items[$i])$tag"
+                if ($i -eq $idx) {
+                    Write-Row -Row ($listTop + $r) -Text $text -Color Green
+                } else {
+                    Write-Row -Row ($listTop + $r) -Text $text -Dim $true
+                }
+            }
+
+            $status = ''
+            if ($count -gt $view) {
+                $above = $top
+                $below = $count - $top - $view
+                $parts = @()
+                if ($above -gt 0) { $parts += "выше ещё $above" }
+                if ($below -gt 0) { $parts += "ниже ещё $below" }
+                $status = '    ' + ($parts -join ',  ')
+            }
+            Write-Row -Row ($listTop + $view) -Text $status -Color DarkGray
+
+            $key = [Console]::ReadKey($true)
+            switch ($key.Key) {
+                'UpArrow'   { $idx = Find-NextSelectable $sel $idx -1 }
+                'DownArrow' { $idx = Find-NextSelectable $sel $idx  1 }
+                'PageUp'    { for ($n = 0; $n -lt $view; $n++) { $idx = Find-NextSelectable $sel $idx -1 } }
+                'PageDown'  { for ($n = 0; $n -lt $view; $n++) { $idx = Find-NextSelectable $sel $idx  1 } }
+                'Home'      { $idx = $firstSel }
+                'End'       { $idx = $lastSel }
+                'Enter'     { return $idx }
+                'Escape'    { return -1 }
+                default {
+                    if ($key.KeyChar -eq 'q' -or $key.KeyChar -eq 'Q') { return -1 }
+                }
+            }
+        }
+    } finally {
+        [Console]::CursorVisible = $true
+        try { [Console]::SetCursorPosition(0, [Math]::Min([Console]::WindowHeight - 1, $listTop + $view + 1)) } catch { }
+        Write-Host ''
+    }
+}
+
+function Show-Message {
+    param([string]$Text, [ConsoleColor]$Color = [ConsoleColor]::Yellow)
+    Clear-Host
+    Write-Host ''
+    Write-Host $Text -ForegroundColor $Color
+    Write-Host ''
+    Write-Host 'Нажмите любую клавишу...' -ForegroundColor DarkGray
+    [Console]::ReadKey($true) | Out-Null
+}
+
+function Read-Text {
+    param([string]$Prompt)
+    Clear-Host
+    Write-Host ''
+    Write-Host $Prompt -ForegroundColor Cyan
+    Write-Host 'Пустая строка — отмена.' -ForegroundColor DarkGray
+    Write-Host ''
+    [Console]::CursorVisible = $true
+    $value = Read-Host '>'
+    if ([string]::IsNullOrWhiteSpace($value)) { return $null }
+    return $value
+}
+
+# ============================================================================
+#  Конфигурация
+# ============================================================================
+
+$iniPath = if ($ConfigPath) { $ConfigPath } else { Join-Path $PSScriptRoot 'osp-launch.ini' }
+$userIni    = Read-IniFile $iniPath
+$builtinIni = Read-IniLines -Lines ($BUILTIN_INI -split "`r?`n")
+
+$script:UserDefaults    = $userIni['defaults']
+$script:BuiltinDefaults = $builtinIni['defaults']
+
+# --- секции команд: встроенные, поверх — пользовательские (по ключам) --------
+$script:CommandSections = @{}
+foreach ($src in @($builtinIni, $userIni)) {
+    foreach ($secName in $src.Keys) {
+        if ($secName -notmatch '^\s*(?i:command|cmd)\s*:\s*(.+?)\s*$') { continue }
+        $id = $matches[1].ToLower()
+        if (-not $script:CommandSections.ContainsKey($id)) { $script:CommandSections[$id] = [ordered]@{} }
+        $target = $script:CommandSections[$id]
+        foreach ($k in $src[$secName].Keys) { $target[$k] = @($src[$secName][$k]) }
+    }
+}
+
+function New-DirConfig {
+    param([string]$Path, $Section)
+
+    $path = Expand-Path $Path
+    if (-not $path) { return $null }
+    $path = $path.TrimEnd('\')
+
+    $osp = Get-Bool (Get-Setting $Section 'osp' 'no')
+    $subRaw = Get-Setting $Section 'subdirs' ''
+    $subAuto = ($subRaw -and $subRaw.Trim().ToLower() -eq 'auto')
+
+    return [PSCustomObject]@{
+        Path       = $path
+        Title      = Get-Setting $Section 'title' $path
+        Enabled    = Get-Bool (Get-Setting $Section 'enabled' 'yes') $true
+        Osp        = $osp
+        Marker     = Get-Bool (Get-Setting $Section 'osp_marker' $(if ($osp) { 'yes' } else { 'no' }))
+        Modules    = Expand-Path (Get-Setting $Section 'osp_modules' 'C:\OSPanel\modules')
+        OspEnv     = Get-Setting $Section 'osp_env' 'osp add ${php}'
+        ProjectIni = Get-Setting $Section 'osp_project_ini' '.osp\project.ini'
+        PhpKey     = Get-Setting $Section 'osp_php_key' 'php_engine'
+        PhpMode    = (Get-Setting $Section 'php_mode' 'ini').ToLower()
+        SubAuto     = $subAuto
+        Subdirs     = $(if ($subAuto) { @() } else { Split-Csv $subRaw })
+        SubMarkers  = Split-Csv (Get-Setting $Section 'subdirs_markers' 'package.json, composer.json')
+        SubSkip     = Split-Csv (Get-Setting $Section 'subdirs_skip' '.*, node_modules, vendor, dist, build')
+        Exclude    = Split-Csv (Get-Setting $Section 'exclude' '')
+        Include    = Split-Csv (Get-Setting $Section 'include' '')
+        Commands   = Split-Csv (Get-Setting $Section 'commands' 'claude, terminal, explorer')
+    }
+}
+
+function Get-DirConfigs {
+    $list = @()
+    foreach ($secName in $userIni.Keys) {
+        if ($secName -match '^\s*(?i:dir|directory)\s*:\s*(.+?)\s*$') {
+            $sec  = $userIni[$secName]
+            $path = Get-IniValue $sec 'path' $matches[1]
+            $cfg  = New-DirConfig -Path $path -Section $sec
+            if ($cfg -and $cfg.Enabled) { $list += $cfg }
+        }
+        elseif ($secName -match '^\s*(?i:directories)\s*$') {
+            # Старый формат: голые пути или  dir = путь
+            $sec = $userIni[$secName]
+            $paths = @(Get-IniList $sec '*') + @(Get-IniList $sec 'dir')
+            foreach ($p in $paths) {
+                $cfg = New-DirConfig -Path $p -Section $null
+                if ($cfg -and $cfg.Enabled) { $list += $cfg }
+            }
+        }
+    }
+    if ($list.Count -eq 0) {
+        $cfg = New-DirConfig -Path 'C:\OSPanel\home' -Section $null
+        if ($cfg) { $list = @($cfg) }
+    }
+    # Убираем дубли путей, сохраняя порядок.
+    $seen = @{}; $out = @()
+    foreach ($d in $list) {
+        $k = $d.Path.ToLower()
+        if ($seen.ContainsKey($k)) { continue }
+        $seen[$k] = $true
+        $out += $d
+    }
+    return , $out
+}
+
+function Get-CommandDef {
+    param([string]$Id)
+    $key = $Id.ToLower()
+    if (-not $script:CommandSections.ContainsKey($key)) { return $null }
+    $sec = $script:CommandSections[$key]
+
+    $runLines = @(Get-IniList $sec 'run' | Where-Object { $_ -and $_.Trim() })
+    $php = (Get-IniValue $sec 'php' 'no').ToLower()
+    if ($php -eq 'true' -or $php -eq '1') { $php = 'yes' }
+    if ($php -eq 'false' -or $php -eq '') { $php = 'no' }
+
+    return [PSCustomObject]@{
+        Id          = $key
+        Title       = Get-IniValue $sec 'title' $Id
+        Shell       = (Get-IniValue $sec 'shell' 'cmd').ToLower()
+        Keep        = Get-Bool (Get-IniValue $sec 'keep' 'yes') $true
+        Run         = $runLines
+        Cwd         = Get-IniValue $sec 'cwd' ''
+        Php         = $php
+        UseOspEnv   = Get-Bool (Get-IniValue $sec 'osp_env' 'yes') $true
+        IfFile      = Split-Csv (Get-IniValue $sec 'if_file' '')
+        IfDir       = Split-Csv (Get-IniValue $sec 'if_dir' '')
+        IfNpmScript = Get-IniValue $sec 'if_npm_script' ''
+        IfOsp       = Get-Bool (Get-IniValue $sec 'if_osp' 'no')
+        Select      = Get-IniValue $sec 'select' ''
+        SelectTitle = Get-IniValue $sec 'select_title' ''
+        Ask         = Get-IniValue $sec 'ask' ''
+    }
+}
+
+# ============================================================================
+#  Проекты
+# ============================================================================
+
+function Get-NpmScripts {
+    param([string]$ProjectPath)
+    $pkg = Join-Path $ProjectPath 'package.json'
+    if (-not (Test-Path -LiteralPath $pkg)) { return $null }
+    try {
+        return (Get-Content -LiteralPath $pkg -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json).scripts
+    } catch {
+        return $null
+    }
+}
+
+function Get-SubdirEntries {
+    param([string]$ProjectPath, $DirCfg)
+
+    # Явный список подпапок из subdirs.
+    if (-not $DirCfg.SubAuto) {
+        return @($DirCfg.Subdirs | Where-Object {
+            Test-Path -LiteralPath (Join-Path $ProjectPath $_) -PathType Container
+        })
+    }
+
+    # subdirs = auto: любая подпапка, где есть один из subdirs_markers.
+    # Пустой subdirs_markers — берём все подпапки, кроме subdirs_skip.
+    $out = @()
+    foreach ($s in @(Get-ChildItem -LiteralPath $ProjectPath -Directory -ErrorAction SilentlyContinue | Sort-Object Name)) {
+        if ($DirCfg.SubSkip.Count -gt 0 -and (Test-NameMatch $s.Name $DirCfg.SubSkip)) { continue }
+        if ($DirCfg.SubMarkers.Count -eq 0) { $out += $s.Name; continue }
+        foreach ($m in $DirCfg.SubMarkers) {
+            if (Test-Path -LiteralPath (Join-Path $s.FullName $m)) { $out += $s.Name; break }
+        }
+    }
+    return $out
+}
+
+function Get-ProjectEntries {
+    param($DirConfigs)
+    $list = @()
+    foreach ($cfg in $DirConfigs) {
+        if (-not (Test-Path -LiteralPath $cfg.Path -PathType Container)) { continue }
+        $projects = @(Get-ChildItem -LiteralPath $cfg.Path -Directory -ErrorAction SilentlyContinue | Sort-Object Name)
+        foreach ($p in $projects) {
+            if ($cfg.Include.Count -gt 0 -and -not (Test-NameMatch $p.Name $cfg.Include)) { continue }
+            if ($cfg.Exclude.Count -gt 0 -and (Test-NameMatch $p.Name $cfg.Exclude)) { continue }
+
+            $hasOsp = Test-Path -LiteralPath (Join-Path $p.FullName $cfg.ProjectIni)
+            $list += [PSCustomObject]@{
+                Display     = $p.Name
+                FullPath    = $p.FullName
+                ProjectPath = $p.FullName
+                Folder      = $p.Name
+                Sub         = ''
+                Dir         = $cfg
+                HasOsp      = $hasOsp
+            }
+            foreach ($sub in (Get-SubdirEntries -ProjectPath $p.FullName -DirCfg $cfg)) {
+                $list += [PSCustomObject]@{
+                    Display     = "$($p.Name)/$sub"
+                    FullPath    = (Join-Path $p.FullName $sub)
+                    ProjectPath = $p.FullName
+                    Folder      = $p.Name
+                    Sub         = $sub
+                    Dir         = $cfg
+                    HasOsp      = $hasOsp
+                }
+            }
+        }
+    }
+    return , $list
+}
+
+# ============================================================================
+#  PHP / OSPanel
+# ============================================================================
+
+function Get-AvailablePhp {
+    param($DirCfg)
+    if (-not $DirCfg.Modules -or -not (Test-Path -LiteralPath $DirCfg.Modules)) { return @() }
+    return @(
+        Get-ChildItem -LiteralPath $DirCfg.Modules -Directory -Filter 'PHP-*' -ErrorAction SilentlyContinue |
+            Select-Object -ExpandProperty Name | Sort-Object
+    )
+}
+
+function Select-PhpVersion {
+    param($DirCfg)
+    $versions = Get-AvailablePhp -DirCfg $DirCfg
+    if ($versions.Count -eq 0) {
+        Show-Message "Модули PHP-* не найдены в:`n  $($DirCfg.Modules)`n`nПроверьте ключ osp_modules в osp-launch.ini." Red
+        return $null
+    }
+    $sel = Select-FromList -Title 'Выбор версии PHP' -Items $versions `
+        -Hint 'UP/DOWN, Enter — выбрать, Esc — назад к меню действий'
+    if ($sel -lt 0) { return $null }
+    return $versions[$sel]
+}
+
+function Get-PhpFromProjectIni {
+    param($Entry)
+    $cfg = $Entry.Dir
+    $iniFile = Join-Path $Entry.ProjectPath $cfg.ProjectIni
+    if (-not (Test-Path -LiteralPath $iniFile)) { return $null }
+    $pattern = '^\s*' + [regex]::Escape($cfg.PhpKey) + '\s*=\s*(\S+)'
+    foreach ($line in (Get-Content -LiteralPath $iniFile -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+        if ($line -match $pattern) { return $matches[1] }
+    }
+    return $null
+}
+
+function Resolve-Php {
+    param($Entry, [string]$Mode)
+    $cfg = $Entry.Dir
+    if ($Mode -eq 'yes' -or -not $Mode) { $Mode = $cfg.PhpMode }
+    if ($Mode -ne 'select') {
+        $fromIni = Get-PhpFromProjectIni -Entry $Entry
+        if ($fromIni) { return $fromIni }
+    }
+    return Select-PhpVersion -DirCfg $cfg
+}
+
+# ============================================================================
+#  Видимость и запуск команд
+# ============================================================================
+
+function New-EntryVars {
+    # Плейсхолдеры, известные ещё до запуска команды (нужны и в условиях, и в run).
+    param($Entry)
+    return @{
+        path     = $Entry.FullPath
+        project  = $Entry.ProjectPath
+        name     = $Entry.Display
+        folder   = $Entry.Folder
+        sub      = $Entry.Sub
+        root     = $Entry.Dir.Path
+        modules  = $Entry.Dir.Modules
+        osp_ini  = (Join-Path $Entry.ProjectPath $Entry.Dir.ProjectIni)
+        php      = ''
+        php_name = ''
+        select   = ''
+        input    = ''
+    }
+}
+
+function Resolve-CondPath {
+    # Путь из if_file/if_dir: плейсхолдеры + абсолютный путь как есть,
+    # относительный — от выбранного пункта.
+    param([string]$Spec, $Entry, [hashtable]$Vars)
+    $p = (Expand-Tokens $Spec $Vars).Trim()
+    if (-not $p) { return $null }
+    if ([System.IO.Path]::IsPathRooted($p)) { return $p }
+    return (Join-Path $Entry.FullPath $p)
+}
+
+function Test-CommandVisible {
+    param($Def, $Entry)
+    if (-not $Def) { return $false }
+    $needsPhp = ($Def.Php -ne 'no')
+    if (($Def.IfOsp -or $needsPhp) -and -not $Entry.Dir.Osp) { return $false }
+
+    $vars = New-EntryVars -Entry $Entry
+
+    if ($Def.IfFile.Count -gt 0) {
+        $ok = $false
+        foreach ($f in $Def.IfFile) {
+            $p = Resolve-CondPath -Spec $f -Entry $Entry -Vars $vars
+            if ($p -and (Test-Path -LiteralPath $p)) { $ok = $true; break }
+        }
+        if (-not $ok) { return $false }
+    }
+    if ($Def.IfDir.Count -gt 0) {
+        $ok = $false
+        foreach ($d in $Def.IfDir) {
+            $p = Resolve-CondPath -Spec $d -Entry $Entry -Vars $vars
+            if ($p -and (Test-Path -LiteralPath $p -PathType Container)) { $ok = $true; break }
+        }
+        if (-not $ok) { return $false }
+    }
+    if ($Def.IfNpmScript) {
+        $scripts = Get-NpmScripts -ProjectPath $Entry.FullPath
+        if (-not $scripts -or -not $scripts.PSObject.Properties[$Def.IfNpmScript]) { return $false }
+    }
+    return $true
+}
+
+function Resolve-Selection {
+    # Список для ключа select. Возвращает выбранное значение или $null (отмена).
+    param($Def, $Entry)
+    $spec = $Def.Select
+    if (-not $spec) { return '' }
+    $spec = $spec.Trim()
+    $title = if ($Def.SelectTitle) { $Def.SelectTitle } else { $Def.Title }
+
+    $items = @()
+    if ($spec.ToLower() -eq 'npm-scripts') {
+        $scripts = Get-NpmScripts -ProjectPath $Entry.FullPath
+        if ($scripts) { $items = @($scripts.PSObject.Properties | ForEach-Object { $_.Name }) }
+        if ($items.Count -eq 0) {
+            Show-Message "В package.json нет секции scripts." Yellow
+            return $null
+        }
+    }
+    elseif ($spec.ToLower() -eq 'php') {
+        $items = Get-AvailablePhp -DirCfg $Entry.Dir
+        if ($items.Count -eq 0) { Show-Message "Модули PHP-* не найдены." Red; return $null }
+    }
+    elseif ($spec -match '^(?i:list)\s*:\s*(.+)$') {
+        $items = Split-Csv $matches[1]
+    }
+    else {
+        $items = Split-Csv $spec
+    }
+    if ($items.Count -eq 0) { return $null }
+
+    $sel = Select-FromList -Title $title -Items $items -Hint 'UP/DOWN, Enter — выбрать, Esc — назад'
+    if ($sel -lt 0) { return $null }
+    return $items[$sel]
+}
+
+function Invoke-CommandDef {
+    param($Def, $Entry)
+
+    $vars  = New-EntryVars -Entry $Entry
+    $lines = @()
+
+    if ($Def.Php -ne 'no') {
+        $engine = Resolve-Php -Entry $Entry -Mode $Def.Php
+        if (-not $engine) { return }
+        $vars['php_name'] = $engine
+        $vars['php']      = $engine.ToLower()
+        if ($Def.UseOspEnv -and $Entry.Dir.OspEnv) {
+            $lines += Expand-Tokens $Entry.Dir.OspEnv $vars
+        }
+    }
+
+    if ($Def.Select) {
+        $picked = Resolve-Selection -Def $Def -Entry $Entry
+        if ($null -eq $picked) { return }
+        $vars['select'] = $picked
+    }
+
+    if ($Def.Ask) {
+        $text = Read-Text -Prompt $Def.Ask
+        if ($null -eq $text) { return }
+        $vars['input'] = $text
+    }
+
+    foreach ($r in $Def.Run) { $lines += Expand-Tokens $r $vars }
+    $lines = @($lines | Where-Object { $_ -and $_.Trim() })
+
+    $cwd = if ($Def.Cwd) { Expand-Tokens $Def.Cwd $vars } else { $Entry.FullPath }
+    if (-not (Test-Path -LiteralPath $cwd -PathType Container)) { $cwd = $Entry.FullPath }
+
+    switch ($Def.Shell) {
+        'none' {
+            if ($lines.Count -eq 0) { return }
+            foreach ($line in $lines) { Start-DirectProcess -Line $line -Cwd $cwd }
+        }
+        { $_ -eq 'powershell' -or $_ -eq 'pwsh' } {
+            $exe    = if ($Def.Shell -eq 'pwsh') { 'pwsh.exe' } else { 'powershell.exe' }
+            $psArgs = '-NoLogo -NoProfile'
+            if ($Def.Keep) { $psArgs += ' -NoExit' }
+            if ($lines.Count -gt 0) {
+                $joined = ($lines -join '; ').Replace('"', '\"')
+                $psArgs += " -Command `"$joined`""
+            }
+            Start-Process -FilePath $exe -ArgumentList $psArgs -WorkingDirectory $cwd | Out-Null
+        }
+        default {
+            $flag = if ($Def.Keep) { '/k' } else { '/c' }
+            if ($lines.Count -eq 0) {
+                Start-Process -FilePath 'cmd.exe' -ArgumentList $flag -WorkingDirectory $cwd | Out-Null
+            } else {
+                $joined = $lines -join ' && '
+                # cmd съедает первую и последнюю кавычку, если строка с неё начинается,
+                # поэтому в таком случае оборачиваем всё ещё одной парой.
+                if ($joined.StartsWith('"')) { $joined = '"' + $joined + '"' }
+                Start-Process -FilePath 'cmd.exe' -ArgumentList "$flag $joined" -WorkingDirectory $cwd | Out-Null
+            }
+        }
+    }
+}
+
+function Start-DirectProcess {
+    param([string]$Line, [string]$Cwd)
+    $line = $Line.Trim()
+    if ($line.StartsWith('"')) {
+        $end = $line.IndexOf('"', 1)
+        if ($end -lt 0) { $end = $line.Length - 1 }
+        $exe  = $line.Substring(1, $end - 1)
+        $rest = $line.Substring([Math]::Min($end + 1, $line.Length)).Trim()
+    } else {
+        $sp = $line.IndexOf(' ')
+        if ($sp -lt 0) { $exe = $line; $rest = '' }
+        else { $exe = $line.Substring(0, $sp); $rest = $line.Substring($sp + 1).Trim() }
+    }
+    try {
+        if ($rest) {
+            Start-Process -FilePath $exe -ArgumentList $rest -WorkingDirectory $Cwd | Out-Null
+        } else {
+            Start-Process -FilePath $exe -WorkingDirectory $Cwd | Out-Null
+        }
+    } catch {
+        Show-Message "Не удалось запустить:`n  $line`n`n$($_.Exception.Message)" Red
+    }
+}
+
+# ============================================================================
+#  Меню действий
+# ============================================================================
+
+function Show-ActionMenu {
+    param($Entry)
+
+    while ($true) {
+        $items = @(); $defs = @()
+        foreach ($id in $Entry.Dir.Commands) {
+            $def = Get-CommandDef -Id $id
+            if (-not $def) {
+                $items += "$id  [нет секции [command:$id] в ini]"
+                $defs  += $null
+                continue
+            }
+            if (-not (Test-CommandVisible -Def $def -Entry $Entry)) { continue }
+            $items += $def.Title
+            $defs  += $def
+        }
+
+        $items += '<-- Назад к списку проектов'; $defs += 'back'
+        $items += 'Выход';                       $defs += 'quit'
+
+        $title = "Проект: $($Entry.Display)"
+        $title += "`nПуть:   $($Entry.FullPath)"
+        if ($Entry.Dir.Osp) {
+            $php = Get-PhpFromProjectIni -Entry $Entry
+            $title += if ($php) { "`nPHP:    $php  (из $($Entry.Dir.ProjectIni))" }
+                      else      { "`nPHP:    не задан в $($Entry.Dir.ProjectIni) — будет спрошен" }
+        }
+        $title += "`n`nЧто запустить?"
+
+        $sel = Select-FromList -Title $title -Items $items -Hint 'UP/DOWN, Enter — запуск, Esc — назад к проектам'
+        if ($sel -lt 0) { return 'back' }
+
+        $chosen = $defs[$sel]
+        if ($chosen -eq 'back') { return 'back' }
+        if ($chosen -eq 'quit') { return 'quit' }
+        if ($null -eq $chosen)  { continue }
+
+        Invoke-CommandDef -Def $chosen -Entry $Entry
+    }
+}
+
+# ============================================================================
+#  Главный цикл
+# ============================================================================
+
+$dirConfigs   = Get-DirConfigs
+$entries      = Get-ProjectEntries -DirConfigs $dirConfigs
+$launcherName = Get-IniValue $userIni['launcher'] 'title' 'Проекты'
+
+if ($entries.Count -eq 0) {
+    Clear-Host
+    Write-Host 'Проекты не найдены. Проверены директории:' -ForegroundColor Red
+    foreach ($d in $dirConfigs) { Write-Host "  $($d.Path)" -ForegroundColor DarkGray }
+    Write-Host ''
+    Write-Host "Конфигурация: $iniPath" -ForegroundColor DarkGray
+    Write-Host ''
+    Read-Host 'Enter — выход' | Out-Null
+    exit 0
+}
+
+# Список строится абзацами: заголовок директории + её проекты.
+$displays = @(); $tags = @(); $selectable = @(); $rows = @()
+$first = $true
+foreach ($cfg in $dirConfigs) {
+    $group = @($entries | Where-Object { $_.Dir.Path -eq $cfg.Path })
+    if ($group.Count -eq 0) { continue }
+    if (-not $first) { $displays += ' '; $tags += ''; $selectable += $false; $rows += $null }
+    $first = $false
+
+    $displays += $cfg.Title; $tags += ''; $selectable += $false; $rows += $null
+    foreach ($e in $group) {
+        $displays   += "  $($e.Display)"
+        $tags       += $(if ($cfg.Marker -and -not $e.HasOsp) { "  [нет $($cfg.ProjectIni)]" } else { '' })
+        $selectable += $true
+        $rows       += $e
+    }
+}
+
+$highlight = ''
+while ($true) {
+    $initial = -1
+    if ($highlight) {
+        for ($i = 0; $i -lt $rows.Count; $i++) {
+            if ($rows[$i] -and $rows[$i].FullPath -eq $highlight) { $initial = $i; break }
+        }
+    }
+
+    $sel = Select-FromList -Title $launcherName -Items $displays -Tags $tags -Selectable $selectable `
+        -Hint 'UP/DOWN, Enter — выбрать, Esc/q — выход' -InitialIndex $initial
+    if ($sel -lt 0) { break }
+
+    $entry = $rows[$sel]
+    $highlight = $entry.FullPath
+    if ((Show-ActionMenu -Entry $entry) -eq 'quit') { break }
+}
+
+Clear-Host
+exit 0
