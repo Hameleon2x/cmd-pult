@@ -480,6 +480,7 @@ function Get-CommandDef {
         Id          = $key
         Title       = Get-IniValue $sec 'title' $Id
         Shell       = (Get-IniValue $sec 'shell' 'cmd').ToLower()
+        Spawn       = (Get-IniValue $sec 'spawn' 'auto').ToLower()
         Keep        = Get-Bool (Get-IniValue $sec 'keep' 'yes') $true
         Run         = $runLines
         Cwd         = Get-IniValue $sec 'cwd' ''
@@ -750,10 +751,15 @@ function Invoke-CommandDef {
     $cwd = if ($Def.Cwd) { Expand-Tokens $Def.Cwd $vars } else { $Entry.FullPath }
     if (-not (Test-Path -LiteralPath $cwd -PathType Container)) { $cwd = $Entry.FullPath }
 
+    # Собираем список процессов к запуску: exe + аргументы + готовая строка.
+    $targets = @()
     switch ($Def.Shell) {
         'none' {
             if ($lines.Count -eq 0) { return }
-            foreach ($line in $lines) { Start-DirectProcess -Line $line -Cwd $cwd }
+            foreach ($line in $lines) {
+                $p = Split-ExeArgs -Line $line
+                $targets += @{ Exe = $p[0]; Args = $p[1]; Line = $line }
+            }
         }
         { $_ -eq 'powershell' -or $_ -eq 'pwsh' } {
             $exe    = if ($Def.Shell -eq 'pwsh') { 'pwsh.exe' } else { 'powershell.exe' }
@@ -763,45 +769,73 @@ function Invoke-CommandDef {
                 $joined = ($lines -join '; ').Replace('"', '\"')
                 $psArgs += " -Command `"$joined`""
             }
-            Start-Process -FilePath $exe -ArgumentList $psArgs -WorkingDirectory $cwd | Out-Null
+            $targets += @{ Exe = $exe; Args = $psArgs; Line = "$exe $psArgs" }
         }
         default {
             $flag = if ($Def.Keep) { '/k' } else { '/c' }
-            if ($lines.Count -eq 0) {
-                Start-Process -FilePath 'cmd.exe' -ArgumentList $flag -WorkingDirectory $cwd | Out-Null
-            } else {
+            $cmdArgs = $flag
+            if ($lines.Count -gt 0) {
                 $joined = $lines -join ' && '
                 # cmd съедает первую и последнюю кавычку, если строка с неё начинается,
                 # поэтому в таком случае оборачиваем всё ещё одной парой.
                 if ($joined.StartsWith('"')) { $joined = '"' + $joined + '"' }
-                Start-Process -FilePath 'cmd.exe' -ArgumentList "$flag $joined" -WorkingDirectory $cwd | Out-Null
+                $cmdArgs = "$flag $joined"
             }
+            $targets += @{ Exe = 'cmd.exe'; Args = $cmdArgs; Line = "cmd.exe $cmdArgs" }
+        }
+    }
+
+    # spawn = auto: через помощника для cmd (иначе osp видит родителем
+    # powershell и отказывается работать), напрямую — для всего остального.
+    $useHelper = switch ($Def.Spawn) {
+        'helper' { $true }
+        'direct' { $false }
+        default  { $Def.Shell -ne 'none' -and $Def.Shell -ne 'powershell' -and $Def.Shell -ne 'pwsh' }
+    }
+
+    foreach ($t in $targets) {
+        try {
+            if ($useHelper) {
+                Start-ViaHelper -Line $t.Line -Cwd $cwd
+            } elseif ($t.Args) {
+                Start-Process -FilePath $t.Exe -ArgumentList $t.Args -WorkingDirectory $cwd | Out-Null
+            } else {
+                Start-Process -FilePath $t.Exe -WorkingDirectory $cwd | Out-Null
+            }
+        } catch {
+            Show-Message "Не удалось запустить:`n  $($t.Line)`n`n$($_.Exception.Message)" Red
         }
     }
 }
 
-function Start-DirectProcess {
+function Start-ViaHelper {
+    # Запуск через osp-launch-spawn.vbs: родителем окна становится wscript.exe.
+    # Команда передаётся файлом-заданием, чтобы не экранировать кавычки.
     param([string]$Line, [string]$Cwd)
+
+    $vbs = Join-Path $PSScriptRoot 'osp-launch-spawn.vbs'
+    if (-not (Test-Path -LiteralPath $vbs)) {
+        # Запасной вариант: посредник cmd (родителем станет он же, а не PowerShell).
+        Start-Process -FilePath 'cmd.exe' -ArgumentList "/c start `"`" $Line" -WorkingDirectory $Cwd | Out-Null
+        return
+    }
+    $job = Join-Path $env:TEMP ('osp-launch-' + [Guid]::NewGuid().ToString('N') + '.job')
+    [System.IO.File]::WriteAllText($job, "$Cwd`r`n$Line`r`n", [System.Text.UnicodeEncoding]::new($false, $true))
+    Start-Process -FilePath 'wscript.exe' -ArgumentList '//nologo', $vbs, $job | Out-Null
+}
+
+function Split-ExeArgs {
+    # Делит строку запуска на программу и аргументы (с учётом кавычек в пути).
+    param([string]$Line)
     $line = $Line.Trim()
     if ($line.StartsWith('"')) {
         $end = $line.IndexOf('"', 1)
         if ($end -lt 0) { $end = $line.Length - 1 }
-        $exe  = $line.Substring(1, $end - 1)
-        $rest = $line.Substring([Math]::Min($end + 1, $line.Length)).Trim()
-    } else {
-        $sp = $line.IndexOf(' ')
-        if ($sp -lt 0) { $exe = $line; $rest = '' }
-        else { $exe = $line.Substring(0, $sp); $rest = $line.Substring($sp + 1).Trim() }
+        return @($line.Substring(1, $end - 1), $line.Substring([Math]::Min($end + 1, $line.Length)).Trim())
     }
-    try {
-        if ($rest) {
-            Start-Process -FilePath $exe -ArgumentList $rest -WorkingDirectory $Cwd | Out-Null
-        } else {
-            Start-Process -FilePath $exe -WorkingDirectory $Cwd | Out-Null
-        }
-    } catch {
-        Show-Message "Не удалось запустить:`n  $line`n`n$($_.Exception.Message)" Red
-    }
+    $sp = $line.IndexOf(' ')
+    if ($sp -lt 0) { return @($line, '') }
+    return @($line.Substring(0, $sp), $line.Substring($sp + 1).Trim())
 }
 
 # ============================================================================
@@ -810,6 +844,12 @@ function Start-DirectProcess {
 
 function Show-ActionMenu {
     param($Entry)
+
+    # Курсор остаётся на последнем выбранном пункте — и после запуска команды,
+    # и при повторном заходе в этот же проект.
+    if ($null -eq $script:ActionIdx) { $script:ActionIdx = @{} }
+    $key = $Entry.FullPath
+    $lastIdx = if ($script:ActionIdx.ContainsKey($key)) { $script:ActionIdx[$key] } else { -1 }
 
     while ($true) {
         $items = @(); $defs = @()
@@ -837,8 +877,11 @@ function Show-ActionMenu {
         }
         $title += "`n`nЧто запустить?"
 
-        $sel = Select-FromList -Title $title -Items $items -Hint 'UP/DOWN, Enter — запуск, Esc — назад к проектам'
+        $sel = Select-FromList -Title $title -Items $items -InitialIndex $lastIdx `
+            -Hint 'UP/DOWN, Enter — запуск, Esc — назад к проектам'
         if ($sel -lt 0) { return 'back' }
+        $lastIdx = $sel
+        $script:ActionIdx[$key] = $sel
 
         $chosen = $defs[$sel]
         if ($chosen -eq 'back') { return 'back' }
@@ -886,22 +929,15 @@ foreach ($cfg in $dirConfigs) {
     }
 }
 
-$highlight = ''
+# Курсор возвращается на тот же проект, с которого уходили в меню действий.
+$initial = -1
 while ($true) {
-    $initial = -1
-    if ($highlight) {
-        for ($i = 0; $i -lt $rows.Count; $i++) {
-            if ($rows[$i] -and $rows[$i].FullPath -eq $highlight) { $initial = $i; break }
-        }
-    }
-
     $sel = Select-FromList -Title $launcherName -Items $displays -Tags $tags -Selectable $selectable `
         -Hint 'UP/DOWN, Enter — выбрать, Esc/q — выход' -InitialIndex $initial
     if ($sel -lt 0) { break }
+    $initial = $sel
 
-    $entry = $rows[$sel]
-    $highlight = $entry.FullPath
-    if ((Show-ActionMenu -Entry $entry) -eq 'quit') { break }
+    if ((Show-ActionMenu -Entry $rows[$sel]) -eq 'quit') { break }
 }
 
 Clear-Host
