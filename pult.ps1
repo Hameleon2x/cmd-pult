@@ -380,7 +380,7 @@ function Read-Text {
 #  Конфигурация
 # ============================================================================
 
-$iniPath = if ($ConfigPath) { $ConfigPath } else { Join-Path $PSScriptRoot 'osp-launch.ini' }
+$iniPath = if ($ConfigPath) { $ConfigPath } else { Join-Path $PSScriptRoot 'pult.ini' }
 $userIni    = Read-IniFile $iniPath
 $builtinIni = Read-IniLines -Lines ($BUILTIN_INI -split "`r?`n")
 
@@ -587,7 +587,7 @@ function Select-PhpVersion {
     param($DirCfg)
     $versions = Get-AvailablePhp -DirCfg $DirCfg
     if ($versions.Count -eq 0) {
-        Show-Message "Модули PHP-* не найдены в:`n  $($DirCfg.Modules)`n`nПроверьте ключ osp_modules в osp-launch.ini." Red
+        Show-Message "Модули PHP-* не найдены в:`n  $($DirCfg.Modules)`n`nПроверьте ключ osp_modules в pult.ini." Red
         return $null
     }
     $sel = Select-FromList -Title 'Выбор версии PHP' -Items $versions `
@@ -809,17 +809,17 @@ function Invoke-CommandDef {
 }
 
 function Start-ViaHelper {
-    # Запуск через osp-launch-spawn.vbs: родителем окна становится wscript.exe.
+    # Запуск через pult-spawn.vbs: родителем окна становится wscript.exe.
     # Команда передаётся файлом-заданием, чтобы не экранировать кавычки.
     param([string]$Line, [string]$Cwd)
 
-    $vbs = Join-Path $PSScriptRoot 'osp-launch-spawn.vbs'
+    $vbs = Join-Path $PSScriptRoot 'pult-spawn.vbs'
     if (-not (Test-Path -LiteralPath $vbs)) {
         # Запасной вариант: посредник cmd (родителем станет он же, а не PowerShell).
         Start-Process -FilePath 'cmd.exe' -ArgumentList "/c start `"`" $Line" -WorkingDirectory $Cwd | Out-Null
         return
     }
-    $job = Join-Path $env:TEMP ('osp-launch-' + [Guid]::NewGuid().ToString('N') + '.job')
+    $job = Join-Path $env:TEMP ('pult-' + [Guid]::NewGuid().ToString('N') + '.job')
     [System.IO.File]::WriteAllText($job, "$Cwd`r`n$Line`r`n", [System.Text.UnicodeEncoding]::new($false, $true))
     Start-Process -FilePath 'wscript.exe' -ArgumentList '//nologo', $vbs, $job | Out-Null
 }
