@@ -399,6 +399,15 @@ foreach ($src in @($builtinIni, $userIni)) {
     }
 }
 
+# --- группы: несколько команд одним пунктом меню ------------------------------
+$script:GroupSections = @{}
+foreach ($src in @($builtinIni, $userIni)) {
+    foreach ($secName in $src.Keys) {
+        if ($secName -notmatch '^\s*(?i:group)\s*:\s*(.+?)\s*$') { continue }
+        $script:GroupSections[$matches[1].ToLower()] = $src[$secName]
+    }
+}
+
 function New-DirConfig {
     param([string]$Path, $Section)
 
@@ -493,6 +502,37 @@ function Get-CommandDef {
         Select      = Get-IniValue $sec 'select' ''
         SelectTitle = Get-IniValue $sec 'select_title' ''
         Ask         = Get-IniValue $sec 'ask' ''
+    }
+}
+
+function Get-GroupDef {
+    # step = <id команды> [@ подпапка]. Подпапка считается от корня проекта,
+    # '@ .' — сам корень, без '@' — выбранный пункт.
+    param([string]$Id)
+    $key = $Id.ToLower()
+    if (-not $script:GroupSections.ContainsKey($key)) { return $null }
+    $sec = $script:GroupSections[$key]
+
+    $steps = @()
+    foreach ($s in (Get-IniList $sec 'step')) {
+        if (-not $s -or -not $s.Trim()) { continue }
+        $cmdId = $s; $sub = $null
+        $at = $s.IndexOf('@')
+        if ($at -ge 0) {
+            $cmdId = $s.Substring(0, $at)
+            $sub   = $s.Substring($at + 1).Trim().Trim([char]'\', [char]'/')
+            if ($sub -eq '.') { $sub = '' }
+        }
+        $steps += [PSCustomObject]@{ Command = $cmdId.Trim(); Sub = $sub }
+    }
+
+    return [PSCustomObject]@{
+        Id       = $key
+        IsGroup  = $true
+        Title    = Get-IniValue $sec 'title' $Id
+        Layout   = (Get-IniValue $sec 'layout' 'windows').Trim().ToLower()
+        Steps    = $steps
+        Projects = Split-Csv (Get-IniValue $sec 'projects' '')
     }
 }
 
@@ -683,6 +723,91 @@ function Test-CommandVisible {
     return $true
 }
 
+function Get-StepEntry {
+    # Пункт, в котором выполняется шаг группы.
+    param($Entry, $Sub)
+    if ($null -eq $Sub) { return $Entry }
+    $display = if ($Sub) { "$($Entry.Folder)/$Sub" } else { $Entry.Folder }
+    $full    = if ($Sub) { Join-Path $Entry.ProjectPath $Sub } else { $Entry.ProjectPath }
+    return [PSCustomObject]@{
+        Display     = $display
+        FullPath    = $full
+        ProjectPath = $Entry.ProjectPath
+        Folder      = $Entry.Folder
+        Sub         = $Sub
+        Dir         = $Entry.Dir
+        HasOsp      = $Entry.HasOsp
+    }
+}
+
+function Get-GroupProblem {
+    # Ошибка в описании группы (пустая, ссылка на несуществующую команду) или $null.
+    param($Group)
+    if ($Group.Steps.Count -eq 0) { return 'нет ни одного step' }
+    foreach ($st in $Group.Steps) {
+        if (-not (Get-CommandDef -Id $st.Command)) { return "нет секции [command:$($st.Command)]" }
+    }
+    return $null
+}
+
+function Test-GroupVisible {
+    # Группа видна, только если видны все её шаги. Если хоть один шаг привязан
+    # к подпапке — группа показывается только у корня проекта.
+    param($Group, $Entry)
+    if ($Group.Projects.Count -gt 0 -and -not (Test-NameMatch $Entry.Folder $Group.Projects)) { return $false }
+    if ($Entry.Sub -and @($Group.Steps | Where-Object { $null -ne $_.Sub }).Count -gt 0) { return $false }
+    foreach ($st in $Group.Steps) {
+        $e = Get-StepEntry -Entry $Entry -Sub $st.Sub
+        if (-not (Test-Path -LiteralPath $e.FullPath -PathType Container)) { return $false }
+        if (-not (Test-CommandVisible -Def (Get-CommandDef -Id $st.Command) -Entry $e)) { return $false }
+    }
+    return $true
+}
+
+function Invoke-GroupDef {
+    # layout = windows — каждый шаг в своём окне.
+    # layout = panes / tabs — все шаги в одном окне Windows Terminal: панелями
+    # или вкладками. Шаги с shell = none запускаются как обычно, мимо терминала.
+    # Версия PHP спрашивается один раз на всю группу. Отмена любого вопроса
+    # обрывает группу: в режиме panes/tabs не откроется ничего.
+    param($Group, $Entry)
+    $collect = ($Group.Layout -eq 'panes' -or $Group.Layout -eq 'tabs')
+    if ($collect -and -not (Get-Command 'wt.exe' -ErrorAction SilentlyContinue)) {
+        Show-Message "Windows Terminal (wt.exe) не найден — шаги откроются отдельными окнами." Yellow
+        $collect = $false
+    }
+
+    $script:GroupPhp = @{}
+    $parts = @()
+    try {
+        foreach ($st in $Group.Steps) {
+            $e = Get-StepEntry -Entry $Entry -Sub $st.Sub
+            $r = Invoke-CommandDef -Def (Get-CommandDef -Id $st.Command) -Entry $e -Collect:$collect
+            if ($r -is [hashtable]) { $parts += $r; continue }
+            if (-not $r) { return }
+        }
+    } finally {
+        $script:GroupPhp = $null
+    }
+    if ($parts.Count -eq 0) { return }
+
+    # wt -w new new-tab -d <папка> <команда> ; split-pane -d <папка> <команда> ...
+    # ';' — разделитель команд wt, поэтому внутри самих команд он экранируется.
+    $sub = if ($Group.Layout -eq 'panes') { 'split-pane' } else { 'new-tab' }
+    $wt = @()
+    for ($i = 0; $i -lt $parts.Count; $i++) {
+        $verb = if ($i -eq 0) { 'new-tab' } else { $sub }
+        $wt += "$verb -d `"$($parts[$i].Cwd)`" $($parts[$i].Line.Replace(';', '\;'))"
+    }
+    $line = 'wt.exe -w new ' + ($wt -join ' ; ')
+    try {
+        # Через помощника, как и cmd: родителем не должен быть powershell.
+        Start-ViaHelper -Line $line -Cwd $Entry.ProjectPath
+    } catch {
+        Show-Message "Не удалось запустить:`n  $line`n`n$($_.Exception.Message)" Red
+    }
+}
+
 function Resolve-Selection {
     # Список для ключа select. Возвращает выбранное значение или $null (отмена).
     param($Def, $Entry)
@@ -718,14 +843,22 @@ function Resolve-Selection {
 }
 
 function Invoke-CommandDef {
-    param($Def, $Entry)
+    # $true — запущено, $false — отменено. С -Collect консольная команда не
+    # запускается, а возвращается как @{ Line; Cwd } — для сборки в Windows Terminal.
+    param($Def, $Entry, [switch]$Collect)
 
     $vars  = New-EntryVars -Entry $Entry
     $lines = @()
 
     if ($Def.Php -ne 'no') {
-        $engine = Resolve-Php -Entry $Entry -Mode $Def.Php
-        if (-not $engine) { return }
+        $engine = $null
+        if ($script:GroupPhp -and $script:GroupPhp.ContainsKey($Entry.ProjectPath)) {
+            $engine = $script:GroupPhp[$Entry.ProjectPath]
+        } else {
+            $engine = Resolve-Php -Entry $Entry -Mode $Def.Php
+            if ($engine -and $null -ne $script:GroupPhp) { $script:GroupPhp[$Entry.ProjectPath] = $engine }
+        }
+        if (-not $engine) { return $false }
         $vars['php_name'] = $engine
         $vars['php']      = $engine.ToLower()
         if ($Def.UseOspEnv -and $Entry.Dir.OspEnv) {
@@ -735,13 +868,13 @@ function Invoke-CommandDef {
 
     if ($Def.Select) {
         $picked = Resolve-Selection -Def $Def -Entry $Entry
-        if ($null -eq $picked) { return }
+        if ($null -eq $picked) { return $false }
         $vars['select'] = $picked
     }
 
     if ($Def.Ask) {
         $text = Read-Text -Prompt $Def.Ask
-        if ($null -eq $text) { return }
+        if ($null -eq $text) { return $false }
         $vars['input'] = $text
     }
 
@@ -755,7 +888,7 @@ function Invoke-CommandDef {
     $targets = @()
     switch ($Def.Shell) {
         'none' {
-            if ($lines.Count -eq 0) { return }
+            if ($lines.Count -eq 0) { return $false }
             foreach ($line in $lines) {
                 $p = Split-ExeArgs -Line $line
                 $targets += @{ Exe = $p[0]; Args = $p[1]; Line = $line }
@@ -772,6 +905,15 @@ function Invoke-CommandDef {
             $targets += @{ Exe = $exe; Args = $psArgs; Line = "$exe $psArgs" }
         }
         default {
+            # Заголовок окна — чтобы различать окна, когда их открыто несколько.
+            # Ставится после osp add: тот задаёт свой заголовок.
+            $winTitle = 'title ' + ("$($Entry.Display) - $($Def.Title)" -replace '([\^&|<>])', '^$1')
+            if ($Def.Php -ne 'no' -and $Def.UseOspEnv -and $Entry.Dir.OspEnv) {
+                $lines = @($lines[0], $winTitle) + @($lines | Select-Object -Skip 1)
+            } else {
+                $lines = @($winTitle) + $lines
+            }
+
             $flag = if ($Def.Keep) { '/k' } else { '/c' }
             $cmdArgs = $flag
             if ($lines.Count -gt 0) {
@@ -783,6 +925,10 @@ function Invoke-CommandDef {
             }
             $targets += @{ Exe = 'cmd.exe'; Args = $cmdArgs; Line = "cmd.exe $cmdArgs" }
         }
+    }
+
+    if ($Collect -and $Def.Shell -ne 'none') {
+        return @{ Line = $targets[0].Line; Cwd = $cwd }
     }
 
     # spawn = auto: через помощника для cmd (иначе osp видит родителем
@@ -806,6 +952,7 @@ function Invoke-CommandDef {
             Show-Message "Не удалось запустить:`n  $($t.Line)`n`n$($_.Exception.Message)" Red
         }
     }
+    return $true
 }
 
 function Start-ViaHelper {
@@ -854,6 +1001,19 @@ function Show-ActionMenu {
     while ($true) {
         $items = @(); $defs = @()
         foreach ($id in $Entry.Dir.Commands) {
+            $group = Get-GroupDef -Id $id
+            if ($group) {
+                $problem = Get-GroupProblem -Group $group
+                if ($problem) {
+                    $items += "$($group.Title)  [$problem]"
+                    $defs  += $null
+                    continue
+                }
+                if (-not (Test-GroupVisible -Group $group -Entry $Entry)) { continue }
+                $items += $group.Title
+                $defs  += $group
+                continue
+            }
             $def = Get-CommandDef -Id $id
             if (-not $def) {
                 $items += "$id  [нет секции [command:$id] в ini]"
@@ -888,7 +1048,11 @@ function Show-ActionMenu {
         if ($chosen -eq 'quit') { return 'quit' }
         if ($null -eq $chosen)  { continue }
 
-        Invoke-CommandDef -Def $chosen -Entry $Entry
+        if ($chosen.IsGroup) {
+            Invoke-GroupDef -Group $chosen -Entry $Entry
+        } else {
+            Invoke-CommandDef -Def $chosen -Entry $Entry | Out-Null
+        }
     }
 }
 
