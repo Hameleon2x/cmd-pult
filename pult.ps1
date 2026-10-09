@@ -975,7 +975,8 @@ function Start-ViaHelper {
     }
     $job = Join-Path $env:TEMP ('pult-' + [Guid]::NewGuid().ToString('N') + '.job')
     [System.IO.File]::WriteAllText($job, "$Cwd`r`n$Line`r`n", [System.Text.UnicodeEncoding]::new($false, $true))
-    Start-Process -FilePath 'wscript.exe' -ArgumentList '//nologo', $vbs, $job | Out-Null
+    # Start-Process не берёт аргументы в кавычки — пути с пробелами квотируем сами.
+    Start-Process -FilePath 'wscript.exe' -ArgumentList "//nologo `"$vbs`" `"$job`"" | Out-Null
 }
 
 function Split-ExeArgs {
