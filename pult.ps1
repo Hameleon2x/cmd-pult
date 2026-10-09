@@ -381,6 +381,11 @@ function Read-Text {
 # ============================================================================
 
 $iniPath = if ($ConfigPath) { $ConfigPath } else { Join-Path $PSScriptRoot 'pult.ini' }
+# pult.ini в git не хранится. При первом запуске он делается из примера.
+if (-not $ConfigPath -and -not (Test-Path -LiteralPath $iniPath)) {
+    $exampleIni = Join-Path $PSScriptRoot 'pult.example.ini'
+    if (Test-Path -LiteralPath $exampleIni) { Copy-Item -LiteralPath $exampleIni -Destination $iniPath }
+}
 $userIni    = Read-IniFile $iniPath
 $builtinIni = Read-IniLines -Lines ($BUILTIN_INI -split "`r?`n")
 
@@ -499,6 +504,7 @@ function Get-CommandDef {
         IfDir       = Split-Csv (Get-IniValue $sec 'if_dir' '')
         IfNpmScript = Get-IniValue $sec 'if_npm_script' ''
         IfOsp       = Get-Bool (Get-IniValue $sec 'if_osp' 'no')
+        Projects    = Split-Csv (Get-IniValue $sec 'projects' '')
         Select      = Get-IniValue $sec 'select' ''
         SelectTitle = Get-IniValue $sec 'select_title' ''
         Ask         = Get-IniValue $sec 'ask' ''
@@ -697,6 +703,7 @@ function Test-CommandVisible {
     if (-not $Def) { return $false }
     $needsPhp = ($Def.Php -ne 'no')
     if (($Def.IfOsp -or $needsPhp) -and -not $Entry.Dir.Osp) { return $false }
+    if ($Def.Projects.Count -gt 0 -and -not (Test-NameMatch $Entry.Folder $Def.Projects)) { return $false }
 
     $vars = New-EntryVars -Entry $Entry
 
@@ -1069,7 +1076,8 @@ if ($entries.Count -eq 0) {
     Write-Host 'Проекты не найдены. Проверены директории:' -ForegroundColor Red
     foreach ($d in $dirConfigs) { Write-Host "  $($d.Path)" -ForegroundColor DarkGray }
     Write-Host ''
-    Write-Host "Конфигурация: $iniPath" -ForegroundColor DarkGray
+    Write-Host "Впишите свои папки с проектами в секции [dir:...] файла:" -ForegroundColor Yellow
+    Write-Host "  $iniPath" -ForegroundColor Yellow
     Write-Host ''
     Read-Host 'Enter — выход' | Out-Null
     exit 0
