@@ -428,6 +428,7 @@ function New-DirConfig {
         Path       = $path
         Title      = Get-Setting $Section 'title' $path
         Enabled    = Get-Bool (Get-Setting $Section 'enabled' 'yes') $true
+        Create     = Get-Bool (Get-Setting $Section 'create' 'yes') $true
         Osp        = $osp
         Marker     = Get-Bool (Get-Setting $Section 'osp_marker' $(if ($osp) { 'yes' } else { 'no' }))
         Modules    = Expand-Path (Get-Setting $Section 'osp_modules' 'C:\OSPanel\modules')
@@ -614,6 +615,34 @@ function Get-ProjectEntries {
         }
     }
     return , $list
+}
+
+function New-ProjectFolder {
+    # Спрашивает имя и создаёт папку проекта. Возвращает имя или $null (отмена).
+    param($DirCfg)
+    $bad = [System.IO.Path]::GetInvalidFileNameChars()
+    while ($true) {
+        $name = Read-Text -Prompt "Новый проект в $($DirCfg.Path)`nИмя папки:"
+        if ($null -eq $name) { return $null }
+        $name = $name.Trim()
+
+        $problem = $null
+        if ($name -eq '.' -or $name -eq '..' -or $name.IndexOfAny($bad) -ge 0) {
+            $problem = "Недопустимое имя папки: $name"
+        } elseif (Test-Path -LiteralPath (Join-Path $DirCfg.Path $name)) {
+            $problem = "Уже есть: $(Join-Path $DirCfg.Path $name)"
+        }
+        if ($problem) { Show-Message $problem Red; continue }
+
+        try {
+            # Не New-Item: тот спотыкается о [ ] в имени.
+            [System.IO.Directory]::CreateDirectory((Join-Path $DirCfg.Path $name)) | Out-Null
+        } catch {
+            Show-Message "Не удалось создать папку:`n  $(Join-Path $DirCfg.Path $name)`n`n$($_.Exception.Message)" Red
+            return $null
+        }
+        return $name
+    }
 }
 
 # ============================================================================
@@ -1069,10 +1098,36 @@ function Show-ActionMenu {
 # ============================================================================
 
 $dirConfigs   = Get-DirConfigs
-$entries      = Get-ProjectEntries -DirConfigs $dirConfigs
 $launcherName = Get-IniValue $userIni['launcher'] 'title' 'Проекты'
 
-if ($entries.Count -eq 0) {
+function Get-MainList {
+    # Список строится абзацами: заголовок директории + её проекты + «Создать проект».
+    # Rows: проект, @{ CreateIn = директория } или $null (заголовок/пустая строка).
+    $entries = Get-ProjectEntries -DirConfigs $dirConfigs
+    $displays = @(); $tags = @(); $selectable = @(); $rows = @()
+    foreach ($cfg in $dirConfigs) {
+        if (-not (Test-Path -LiteralPath $cfg.Path -PathType Container)) { continue }
+        $group = @($entries | Where-Object { $_.Dir.Path -eq $cfg.Path })
+        if ($group.Count -eq 0 -and -not $cfg.Create) { continue }
+        if ($rows.Count -gt 0) { $displays += ' '; $tags += ''; $selectable += $false; $rows += $null }
+
+        $displays += $cfg.Title; $tags += ''; $selectable += $false; $rows += $null
+        foreach ($e in $group) {
+            $displays   += "  $($e.Display)"
+            $tags       += $(if ($cfg.Marker -and -not $e.HasOsp) { "  [нет $($cfg.ProjectIni)]" } else { '' })
+            $selectable += $true
+            $rows       += $e
+        }
+        if ($cfg.Create) {
+            $displays += '  + Создать проект'; $tags += ''; $selectable += $true
+            $rows     += @{ CreateIn = $cfg }
+        }
+    }
+    return @{ Displays = $displays; Tags = $tags; Selectable = $selectable; Rows = $rows }
+}
+
+$list = Get-MainList
+if ($list.Rows.Count -eq 0) {
     Clear-Host
     Write-Host 'Проекты не найдены. Проверены директории:' -ForegroundColor Red
     foreach ($d in $dirConfigs) { Write-Host "  $($d.Path)" -ForegroundColor DarkGray }
@@ -1084,33 +1139,35 @@ if ($entries.Count -eq 0) {
     exit 0
 }
 
-# Список строится абзацами: заголовок директории + её проекты.
-$displays = @(); $tags = @(); $selectable = @(); $rows = @()
-$first = $true
-foreach ($cfg in $dirConfigs) {
-    $group = @($entries | Where-Object { $_.Dir.Path -eq $cfg.Path })
-    if ($group.Count -eq 0) { continue }
-    if (-not $first) { $displays += ' '; $tags += ''; $selectable += $false; $rows += $null }
-    $first = $false
-
-    $displays += $cfg.Title; $tags += ''; $selectable += $false; $rows += $null
-    foreach ($e in $group) {
-        $displays   += "  $($e.Display)"
-        $tags       += $(if ($cfg.Marker -and -not $e.HasOsp) { "  [нет $($cfg.ProjectIni)]" } else { '' })
-        $selectable += $true
-        $rows       += $e
-    }
-}
-
 # Курсор возвращается на тот же проект, с которого уходили в меню действий.
 $initial = -1
 while ($true) {
-    $sel = Select-FromList -Title $launcherName -Items $displays -Tags $tags -Selectable $selectable `
+    $sel = Select-FromList -Title $launcherName -Items $list.Displays -Tags $list.Tags -Selectable $list.Selectable `
         -Hint 'UP/DOWN, Enter — выбрать, Esc/q — выход' -InitialIndex $initial
     if ($sel -lt 0) { break }
     $initial = $sel
 
-    if ((Show-ActionMenu -Entry $rows[$sel]) -eq 'quit') { break }
+    $row = $list.Rows[$sel]
+    if ($row -is [hashtable]) {
+        $name = New-ProjectFolder -DirCfg $row.CreateIn
+        if (-not $name) { continue }
+        # Новая папка появляется в списке, курсор встаёт на неё, сразу открывается её меню.
+        $list = Get-MainList
+        $newPath = (Get-Item -LiteralPath (Join-Path $row.CreateIn.Path $name)).FullName
+        for ($i = 0; $i -lt $list.Rows.Count; $i++) {
+            $r = $list.Rows[$i]
+            if ($r -and $r -isnot [hashtable] -and -not $r.Sub -and $r.FullPath -eq $newPath) { $initial = $i; $row = $r; break }
+        }
+        if ($row -is [hashtable]) {
+            # Скрыта include/exclude — меню всё равно открываем.
+            $row = [PSCustomObject]@{
+                Display = $name; FullPath = $newPath; ProjectPath = $newPath; Folder = $name
+                Sub = ''; Dir = $row.CreateIn; HasOsp = $false
+            }
+        }
+    }
+
+    if ((Show-ActionMenu -Entry $row) -eq 'quit') { break }
 }
 
 Clear-Host
