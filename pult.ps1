@@ -234,13 +234,23 @@ function Find-NextSelectable {
     return $From
 }
 
+# Оранжевого среди 16 цветов консоли нет: если консоль понимает ANSI-коды,
+# берём цвет 208 из палитры 256, иначе ближайший — DarkYellow.
+$script:OrangeVt = ''
+try { if ($Host.UI.SupportsVirtualTerminal) { $script:OrangeVt = "$([char]27)[38;5;208m" } } catch { }
+
 function Write-Row {
-    param([int]$Row, [string]$Text, [ConsoleColor]$Color = [ConsoleColor]::Gray, [bool]$Dim = $false)
+    param([int]$Row, [string]$Text, [ConsoleColor]$Color = [ConsoleColor]::Gray, [bool]$Dim = $false,
+          [bool]$Orange = $false)
     $width = [Math]::Max(20, [Console]::WindowWidth - 1)
     if ($Text.Length -gt $width) { $Text = $Text.Substring(0, $width) }
     $padded = $Text.PadRight($width)
     [Console]::SetCursorPosition(0, $Row)
-    if ($Dim) {
+    if ($Orange -and $script:OrangeVt) {
+        Write-Host "$($script:OrangeVt)$padded$([char]27)[0m" -NoNewline
+    } elseif ($Orange) {
+        Write-Host $padded -ForegroundColor DarkYellow -NoNewline
+    } elseif ($Dim) {
         Write-Host $padded -NoNewline
     } else {
         Write-Host $padded -ForegroundColor $Color -NoNewline
@@ -253,6 +263,7 @@ function Select-FromList {
         [Parameter(Mandatory)][string[]] $Items,
         [string[]] $Tags = @(),
         [bool[]]   $Selectable = @(),
+        [bool[]]   $Orange = @(),
         [string]   $Hint,
         [int]      $InitialIndex = 0
     )
@@ -304,7 +315,9 @@ function Select-FromList {
                 $tag = if ($Tags -and $i -lt $Tags.Count) { $Tags[$i] } else { '' }
                 if (-not $sel[$i]) {
                     $text = "$($Items[$i])$tag"
-                    if ($Items[$i].Trim()) {
+                    if ($Orange -and $i -lt $Orange.Count -and $Orange[$i]) {
+                        Write-Row -Row ($listTop + $r) -Text $text -Orange $true
+                    } elseif ($Items[$i].Trim()) {
                         Write-Row -Row ($listTop + $r) -Text $text -Color DarkCyan
                     } else {
                         Write-Row -Row ($listTop + $r) -Text $text -Dim $true
@@ -1100,33 +1113,99 @@ function Show-ActionMenu {
 $dirConfigs   = Get-DirConfigs
 $launcherName = Get-IniValue $userIni['launcher'] 'title' 'Проекты'
 
+# Последние открытые проекты: полные пути, свежие сверху. Файл рядом с пультом,
+# в git не хранится. Путей держим с запасом: удалённые и скрытые пропускаются.
+$script:RecentPath = Join-Path $PSScriptRoot 'pult.recent'
+$script:RecentMax  = 5
+$recentRaw = Get-IniValue $userIni['launcher'] 'recent' $null
+if ($null -ne $recentRaw) {
+    $n = 0
+    if ([int]::TryParse($recentRaw.Trim(), [ref]$n) -and $n -ge 0) { $script:RecentMax = $n }
+}
+
+function Read-Recent {
+    if (-not (Test-Path -LiteralPath $script:RecentPath)) { return @() }
+    return @(Get-Content -LiteralPath $script:RecentPath -Encoding UTF8 -ErrorAction SilentlyContinue |
+        Where-Object { $_ -and $_.Trim() })
+}
+
+function Add-Recent {
+    param([string]$Path)
+    if ($script:RecentMax -le 0) { return }
+    $paths = @($Path) + @(Read-Recent | Where-Object { $_ -ne $Path }) | Select-Object -First 30
+    try {
+        [System.IO.File]::WriteAllLines($script:RecentPath, [string[]]@($paths), [System.Text.UTF8Encoding]::new($true))
+    } catch { }
+}
+
 function Get-MainList {
-    # Список строится абзацами: заголовок директории + её проекты + «Создать проект».
+    # Список строится абзацами: сначала «Последние открытые», затем по абзацу на
+    # директорию — заголовок + её проекты + «Создать проект».
     # Rows: проект, @{ CreateIn = директория } или $null (заголовок/пустая строка).
-    $entries = Get-ProjectEntries -DirConfigs $dirConfigs
-    $displays = @(); $tags = @(); $selectable = @(); $rows = @()
+    # Blocks: 'recent' или путь директории — чтобы вернуть курсор в тот же абзац.
+    param($Entries)
+    $displays = @(); $tags = @(); $selectable = @(); $orange = @(); $rows = @(); $blocks = @()
+
+    if ($script:RecentMax -gt 0) {
+        $byPath = @{}
+        foreach ($e in $Entries) { if (-not $byPath.ContainsKey($e.FullPath)) { $byPath[$e.FullPath] = $e } }
+        $recent = @()
+        foreach ($p in (Read-Recent)) {
+            if ($recent.Count -ge $script:RecentMax) { break }
+            if ($byPath.ContainsKey($p)) { $recent += $byPath[$p] }
+        }
+        if ($recent.Count -gt 0) {
+            $displays += 'Последние открытые'; $tags += ''; $selectable += $false; $orange += $true
+            $rows += $null; $blocks += 'recent'
+            foreach ($e in $recent) {
+                $displays += "  $($e.Display)"; $tags += ''; $selectable += $true; $orange += $false
+                $rows += $e; $blocks += 'recent'
+            }
+        }
+    }
+
     foreach ($cfg in $dirConfigs) {
         if (-not (Test-Path -LiteralPath $cfg.Path -PathType Container)) { continue }
-        $group = @($entries | Where-Object { $_.Dir.Path -eq $cfg.Path })
+        $group = @($Entries | Where-Object { $_.Dir.Path -eq $cfg.Path })
         if ($group.Count -eq 0 -and -not $cfg.Create) { continue }
-        if ($rows.Count -gt 0) { $displays += ' '; $tags += ''; $selectable += $false; $rows += $null }
+        if ($rows.Count -gt 0) {
+            $displays += ' '; $tags += ''; $selectable += $false; $orange += $false; $rows += $null; $blocks += ''
+        }
 
-        $displays += $cfg.Title; $tags += ''; $selectable += $false; $rows += $null
+        $displays += $cfg.Title; $tags += ''; $selectable += $false; $orange += $false
+        $rows += $null; $blocks += $cfg.Path
         foreach ($e in $group) {
             $displays   += "  $($e.Display)"
             $tags       += $(if ($cfg.Marker -and -not $e.HasOsp) { "  [нет $($cfg.ProjectIni)]" } else { '' })
             $selectable += $true
+            $orange     += $false
             $rows       += $e
+            $blocks     += $cfg.Path
         }
         if ($cfg.Create) {
-            $displays += '  + Создать проект'; $tags += ''; $selectable += $true
-            $rows     += @{ CreateIn = $cfg }
+            $displays += '  + Создать проект'; $tags += ''; $selectable += $true; $orange += $false
+            $rows     += @{ CreateIn = $cfg }; $blocks += $cfg.Path
         }
     }
-    return @{ Displays = $displays; Tags = $tags; Selectable = $selectable; Rows = $rows }
+    return @{ Displays = $displays; Tags = $tags; Selectable = $selectable; Orange = $orange
+              Rows = $rows; Blocks = $blocks }
 }
 
-$list = Get-MainList
+function Find-MainRow {
+    # Индекс проекта в списке: сначала в том же абзаце, потом где угодно; -1 — нет.
+    param($List, [string]$Path, [string]$Block)
+    $any = -1
+    for ($i = 0; $i -lt $List.Rows.Count; $i++) {
+        $r = $List.Rows[$i]
+        if (-not $r -or $r -is [hashtable] -or $r.FullPath -ne $Path) { continue }
+        if ($List.Blocks[$i] -eq $Block) { return $i }
+        if ($any -lt 0) { $any = $i }
+    }
+    return $any
+}
+
+$entries = Get-ProjectEntries -DirConfigs $dirConfigs
+$list = Get-MainList -Entries $entries
 if ($list.Rows.Count -eq 0) {
     Clear-Host
     Write-Host 'Проекты не найдены. Проверены директории:' -ForegroundColor Red
@@ -1143,7 +1222,7 @@ if ($list.Rows.Count -eq 0) {
 $initial = -1
 while ($true) {
     $sel = Select-FromList -Title $launcherName -Items $list.Displays -Tags $list.Tags -Selectable $list.Selectable `
-        -Hint 'UP/DOWN, Enter — выбрать, Esc/q — выход' -InitialIndex $initial
+        -Orange $list.Orange -Hint 'UP/DOWN, Enter — выбрать, Esc/q — выход' -InitialIndex $initial
     if ($sel -lt 0) { break }
     $initial = $sel
 
@@ -1152,7 +1231,8 @@ while ($true) {
         $name = New-ProjectFolder -DirCfg $row.CreateIn
         if (-not $name) { continue }
         # Новая папка появляется в списке, курсор встаёт на неё, сразу открывается её меню.
-        $list = Get-MainList
+        $entries = Get-ProjectEntries -DirConfigs $dirConfigs
+        $list = Get-MainList -Entries $entries
         $newPath = (Get-Item -LiteralPath (Join-Path $row.CreateIn.Path $name)).FullName
         for ($i = 0; $i -lt $list.Rows.Count; $i++) {
             $r = $list.Rows[$i]
@@ -1167,7 +1247,14 @@ while ($true) {
         }
     }
 
+    # Проект поднимается наверх «Последних открытых». Курсор после возврата —
+    # на нём же и в том же абзаце: из «Последних» это будет первая строка.
+    $block = $list.Blocks[$initial]
+    Add-Recent -Path $row.FullPath
     if ((Show-ActionMenu -Entry $row) -eq 'quit') { break }
+    $list = Get-MainList -Entries $entries
+    $found = Find-MainRow -List $list -Path $row.FullPath -Block $block
+    if ($found -ge 0) { $initial = $found }
 }
 
 Clear-Host
