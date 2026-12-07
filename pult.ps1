@@ -257,6 +257,114 @@ function Write-Row {
     }
 }
 
+# ----------------------------------------------------------------------------
+#  Ввод: клавиши, мышь, изменение размера окна.
+#  [Console]::ReadKey мышь не видит, поэтому события читаются напрямую из
+#  консоли (ReadConsoleInput). Не вышло скомпилировать или консоль не та —
+#  работаем по-старому, только клавиатурой.
+# ----------------------------------------------------------------------------
+
+$script:ConsoleApi = $false
+try {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class PultConsole {
+    // INPUT_RECORD: поля KEY_EVENT и MOUSE_EVENT лежат поверх друг друга.
+    [StructLayout(LayoutKind.Explicit, Size = 20)]
+    public struct Rec {
+        [FieldOffset(0)]  public ushort EventType;  // 1 — клавиша, 2 — мышь
+        [FieldOffset(4)]  public int    KeyDown;
+        [FieldOffset(10)] public ushort VirtualKey;
+        [FieldOffset(14)] public ushort Char;
+        [FieldOffset(4)]  public short  X;
+        [FieldOffset(6)]  public short  Y;
+        [FieldOffset(8)]  public uint   Buttons;
+        [FieldOffset(16)] public uint   Flags;      // 0 — нажатие/отпускание, 2 — двойной клик, 4 — колесо
+    }
+
+    [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int n);
+    [DllImport("kernel32.dll")] static extern bool GetConsoleMode(IntPtr h, out uint m);
+    [DllImport("kernel32.dll")] static extern bool SetConsoleMode(IntPtr h, uint m);
+    [DllImport("kernel32.dll", EntryPoint = "ReadConsoleInputW")]
+    static extern bool ReadConsoleInput(IntPtr h, [Out] Rec[] buf, uint len, out uint n);
+    [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+    [DllImport("user32.dll")] public static extern uint GetDoubleClickTime();
+
+    static IntPtr In { get { return GetStdHandle(-10); } }
+
+    // Включает события мыши и снимает QuickEdit (иначе клик выделяет текст).
+    // Возвращает прежний режим или -1, если консоль не дала.
+    public static long EnableMouse() {
+        uint m;
+        if (!GetConsoleMode(In, out m)) return -1;
+        uint n = (m | 0x10 | 0x08 | 0x80) & ~(uint)0x40 & ~(uint)0x200;
+        if (!SetConsoleMode(In, n)) return -1;
+        return m;
+    }
+    public static void RestoreMode(long m) {
+        if (m >= 0) SetConsoleMode(In, (uint)m | 0x80);
+    }
+
+    // Следующее событие; EventType = 0, если за ms ничего не пришло.
+    public static Rec Next(uint ms) {
+        Rec[] buf = new Rec[1];
+        uint n;
+        if (WaitForSingleObject(In, ms) != 0) return new Rec();
+        if (!ReadConsoleInput(In, buf, 1, out n) || n == 0) return new Rec();
+        return buf[0];
+    }
+
+    public static string KeyName(Rec r) { return ((ConsoleKey)r.VirtualKey).ToString(); }
+    public static int WheelDelta(Rec r) { return (short)(r.Buttons >> 16); }
+}
+'@
+    $script:ConsoleApi = $true
+} catch { }
+
+$script:DoubleClickMs = 500
+if ($script:ConsoleApi) { try { $script:DoubleClickMs = [int][PultConsole]::GetDoubleClickTime() } catch { } }
+$script:MouseButtons = 0
+
+function Read-UiEvent {
+    # Ждёт события интерфейса и возвращает его описание:
+    #   @{ Type = 'key';    Key = <имя как у ConsoleKey>; Char = <символ> }
+    #   @{ Type = 'click';  Row = <строка буфера> }   — левая кнопка
+    #   @{ Type = 'rclick' }                          — правая кнопка
+    #   @{ Type = 'wheel';  Up = <bool> }
+    #   @{ Type = 'resize' }
+    # Размер окна проверяется опросом: не всякая консоль о нём сообщает.
+    param([int]$Width, [int]$Height, [bool]$Mouse)
+    while ($true) {
+        if ([Console]::WindowWidth -ne $Width -or [Console]::WindowHeight -ne $Height) {
+            return @{ Type = 'resize' }
+        }
+        if (-not $Mouse) {
+            if ([Console]::KeyAvailable) {
+                $k = [Console]::ReadKey($true)
+                return @{ Type = 'key'; Key = [string]$k.Key; Char = $k.KeyChar }
+            }
+            Start-Sleep -Milliseconds 100
+            continue
+        }
+
+        $r = [PultConsole]::Next(150)
+        if ($r.EventType -eq 1 -and $r.KeyDown) {
+            return @{ Type = 'key'; Key = [PultConsole]::KeyName($r); Char = [char]$r.Char }
+        }
+        if ($r.EventType -ne 2) { continue }
+
+        if ($r.Flags -eq 4) { return @{ Type = 'wheel'; Up = ([PultConsole]::WheelDelta($r) -gt 0) } }
+        $prev = $script:MouseButtons
+        $script:MouseButtons = $r.Buttons
+        if ($r.Flags -ne 0 -and $r.Flags -ne 2) { continue }
+        # Нажатие — когда кнопки ещё не было. Двойной клик распознаётся по времени
+        # между нажатиями: Windows Terminal отдельного события для него не шлёт.
+        if (($r.Buttons -band 1) -and -not ($prev -band 1)) { return @{ Type = 'click'; Row = [int]$r.Y } }
+        if (($r.Buttons -band 2) -and -not ($prev -band 2)) { return @{ Type = 'rclick' } }
+    }
+}
+
 function Select-FromList {
     param(
         [Parameter(Mandatory)][string]   $Title,
@@ -285,24 +393,36 @@ function Select-FromList {
     $idx = $InitialIndex
     if ($idx -lt 0 -or $idx -ge $count -or -not $sel[$idx]) { $idx = $firstSel }
 
-    [Console]::CursorVisible = $false
+    $hintText = if ($Hint) { $Hint } else { 'UP/DOWN — навигация, Enter — выбор, Esc — назад' }
+    $oldMode = -1
+    if ($script:ConsoleApi) { $oldMode = [PultConsole]::EnableMouse() }
+    $mouse = ($oldMode -ge 0)
+    $lastClick = -1; $lastClickAt = 0
+    $listTop = 0; $view = 0; $top = 0
+    $drawn = $false
+
     try {
-        Clear-Host
-        foreach ($tl in @($Title -split "`r?`n")) { Write-Host $tl -ForegroundColor Cyan }
-        Write-Host ''
-        $hintText = if ($Hint) { $Hint } else { 'UP/DOWN — навигация, Enter — выбор, Esc — назад' }
-        Write-Host $hintText -ForegroundColor DarkGray
-        Write-Host ''
-        $listTop = [Console]::CursorTop
-
-        # Строк под список: столько, сколько влезает в окно, плюс строка-индикатор прокрутки.
-        $avail = [Console]::WindowHeight - $listTop - 2
-        if ($avail -lt 1) { $avail = 1 }
-        $view = [Math]::Min($count, $avail)
-        for ($i = 0; $i -le $view; $i++) { Write-Host '' }
-        $top = 0
-
         while ($true) {
+            if (-not $drawn) {
+                # Шапка и размеры списка. Перерисовывается целиком и при изменении размера окна.
+                [Console]::CursorVisible = $false
+                $winW = [Console]::WindowWidth
+                $winH = [Console]::WindowHeight
+                Clear-Host
+                foreach ($tl in @($Title -split "`r?`n")) { Write-Host $tl -ForegroundColor Cyan }
+                Write-Host ''
+                Write-Host $hintText -ForegroundColor DarkGray
+                Write-Host ''
+                $listTop = [Console]::CursorTop
+
+                # Строк под список: столько, сколько влезает в окно, плюс строка-индикатор прокрутки.
+                $avail = $winH - $listTop - 2
+                if ($avail -lt 1) { $avail = 1 }
+                $view = [Math]::Min($count, $avail)
+                for ($i = 0; $i -le $view; $i++) { Write-Host '' }
+                $drawn = $true
+            }
+
             if ($idx -lt $top)            { $top = $idx }
             if ($idx -ge $top + $view)    { $top = $idx - $view + 1 }
             if ($top -gt $count - $view)  { $top = $count - $view }
@@ -344,22 +464,48 @@ function Select-FromList {
             }
             Write-Row -Row ($listTop + $view) -Text $status -Color DarkGray
 
-            $key = [Console]::ReadKey($true)
-            switch ($key.Key) {
-                'UpArrow'   { $idx = Find-NextSelectable $sel $idx -1 }
-                'DownArrow' { $idx = Find-NextSelectable $sel $idx  1 }
-                'PageUp'    { for ($n = 0; $n -lt $view; $n++) { $idx = Find-NextSelectable $sel $idx -1 } }
-                'PageDown'  { for ($n = 0; $n -lt $view; $n++) { $idx = Find-NextSelectable $sel $idx  1 } }
-                'Home'      { $idx = $firstSel }
-                'End'       { $idx = $lastSel }
-                'Enter'     { return $idx }
-                'Escape'    { return -1 }
-                default {
-                    if ($key.KeyChar -eq 'q' -or $key.KeyChar -eq 'Q') { return -1 }
+            $ev = Read-UiEvent -Width $winW -Height $winH -Mouse $mouse
+            switch ($ev.Type) {
+                'resize' {
+                    # Пока окно тянут, размер меняется много раз — даём ему устояться.
+                    Start-Sleep -Milliseconds 80
+                    $drawn = $false
+                }
+                'wheel' {
+                    $step = if ($ev.Up) { -1 } else { 1 }
+                    for ($n = 0; $n -lt 3; $n++) { $idx = Find-NextSelectable $sel $idx $step }
+                }
+                'rclick' { return -1 }
+                'click' {
+                    # Клик ставит курсор на пункт, второй клик по нему же в пределах
+                    # времени двойного клика — выбор.
+                    $r = $ev.Row - $listTop
+                    if ($r -lt 0 -or $r -ge $view) { break }
+                    $i = $top + $r
+                    if ($i -ge $count -or -not $sel[$i]) { break }
+                    $now = [Environment]::TickCount
+                    if ($i -eq $lastClick -and ($now - $lastClickAt) -le $script:DoubleClickMs) { return $i }
+                    $idx = $i; $lastClick = $i; $lastClickAt = $now
+                }
+                'key' {
+                    switch ($ev.Key) {
+                        'UpArrow'   { $idx = Find-NextSelectable $sel $idx -1 }
+                        'DownArrow' { $idx = Find-NextSelectable $sel $idx  1 }
+                        'PageUp'    { for ($n = 0; $n -lt $view; $n++) { $idx = Find-NextSelectable $sel $idx -1 } }
+                        'PageDown'  { for ($n = 0; $n -lt $view; $n++) { $idx = Find-NextSelectable $sel $idx  1 } }
+                        'Home'      { $idx = $firstSel }
+                        'End'       { $idx = $lastSel }
+                        'Enter'     { return $idx }
+                        'Escape'    { return -1 }
+                        default {
+                            if ($ev.Char -eq 'q' -or $ev.Char -eq 'Q') { return -1 }
+                        }
+                    }
                 }
             }
         }
     } finally {
+        if ($mouse) { [PultConsole]::RestoreMode($oldMode) }
         [Console]::CursorVisible = $true
         try { [Console]::SetCursorPosition(0, [Math]::Min([Console]::WindowHeight - 1, $listTop + $view + 1)) } catch { }
         Write-Host ''
