@@ -400,6 +400,9 @@ function Select-FromList {
     $lastClick = -1; $lastClickAt = 0
     $listTop = 0; $view = 0; $top = 0
     $drawn = $false
+    # $follow — прокрутить список к выбранному пункту. Колесо крутит только сам
+    # список, курсор остаётся где был; клавиши и клик возвращают список к курсору.
+    $follow = $true
 
     try {
         while ($true) {
@@ -423,8 +426,10 @@ function Select-FromList {
                 $drawn = $true
             }
 
-            if ($idx -lt $top)            { $top = $idx }
-            if ($idx -ge $top + $view)    { $top = $idx - $view + 1 }
+            if ($follow) {
+                if ($idx -lt $top)         { $top = $idx }
+                if ($idx -ge $top + $view) { $top = $idx - $view + 1 }
+            }
             if ($top -gt $count - $view)  { $top = $count - $view }
             if ($top -lt 0)               { $top = 0 }
 
@@ -472,8 +477,9 @@ function Select-FromList {
                     $drawn = $false
                 }
                 'wheel' {
-                    $step = if ($ev.Up) { -1 } else { 1 }
-                    for ($n = 0; $n -lt 3; $n++) { $idx = Find-NextSelectable $sel $idx $step }
+                    # По 3 строки, без перехода по кругу: у края списка просто останавливается.
+                    $top += $(if ($ev.Up) { -3 } else { 3 })
+                    $follow = $false
                 }
                 'rclick' { return -1 }
                 'click' {
@@ -488,6 +494,7 @@ function Select-FromList {
                     $idx = $i; $lastClick = $i; $lastClickAt = $now
                 }
                 'key' {
+                    $follow = $true
                     switch ($ev.Key) {
                         'UpArrow'   { $idx = Find-NextSelectable $sel $idx -1 }
                         'DownArrow' { $idx = Find-NextSelectable $sel $idx  1 }
